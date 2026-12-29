@@ -1,0 +1,34 @@
+Concurrency within one gateway
+
+The HTTP server shares one RateLimiter across its request handlers. Two
+goroutines can call Check for the same client and endpoint at the same time.
+If both read a bucket with one token left before either spends it, both could
+accept a request. The sliding window has the same problem when there is one
+slot left. Concurrent access to the state map and counters would also cause
+data races.
+
+Check holds one mutex while it reads the clock, looks up the key, expires old
+timestamps or refills the bucket, makes the decision, and records the result.
+The next goroutine sees the updated state before making its own decision.
+Stats takes the same mutex to read the counters and the number of tracked
+keys together. The lock covers the limiter's in-memory work, so the HTTP
+handler can write its response after the lock is released. A single mutex
+does serialize checks for independent keys. If contention became an issue,
+sharding the map and its locks by key would let different shards process
+checks in parallel.
+
+Deployment across multiple gateways
+
+Each replica has its own map and mutex. If three replicas each allow five
+requests per ten seconds, a client routed to all three could get fifteen
+requests through in one window. A token bucket would give the client a
+separate burst and refill budget on each replica. A process restart also
+resets that replica's state.
+
+For a quota shared across replicas, I would keep the state in a shared store
+and use one atomic operation per check. The operation would use a common
+clock to expire timestamps or refill tokens, make the decision, and record
+the updated state. Atomicity matters because two gateway replicas could
+otherwise read the same last slot or token before either writes its update.
+The store would add a network round trip and become a dependency for
+enforcing the shared quota.
